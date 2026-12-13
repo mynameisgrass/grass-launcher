@@ -34,7 +34,7 @@ cat <<EOF > "${APP_DIR}/grass-launcher.desktop"
 [Desktop Entry]
 Type=Application
 Name=Grass Launcher
-Comment=Prism-inspired offline Minecraft launcher for Banker SMP
+Comment=Prism-inspired multi-instance Minecraft launcher (v2.0)
 Exec=${BIN_PATH}
 Icon=grass-launcher
 Terminal=false

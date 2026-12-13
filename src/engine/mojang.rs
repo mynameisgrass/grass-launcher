@@ -23,6 +23,7 @@ struct VersionRef {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionDetail {
+    #[allow(dead_code)]
     pub id: String,
     pub main_class: String,
     pub asset_index: AssetIndexRef,

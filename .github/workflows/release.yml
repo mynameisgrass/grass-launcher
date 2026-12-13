@@ -26,12 +26,12 @@ jobs:
           chmod 755 deb/usr/bin/grass-launcher
           cat <<'EOF' > deb/DEBIAN/control
           Package: grass-launcher
-          Version: 1.0.0
+          Version: 2.0.0
           Section: games
           Priority: optional
           Architecture: amd64
           Maintainer: grassthedev
-          Description: Prism-inspired offline Minecraft launcher for Banker SMP
+          Description: Prism-inspired multi-instance Minecraft launcher with Microsoft & Offline auth, modpack imports, Modrinth browser, and Banker SMP sync
           EOF
           cat <<'EOF' > deb/usr/share/applications/grass-launcher.desktop
           [Desktop Entry]

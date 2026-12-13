@@ -1,7 +1,7 @@
 pkgname=grass-launcher
-pkgver=1.0.0
+pkgver=2.0.0
 pkgrel=1
-pkgdesc="Prism-inspired offline Minecraft launcher for Banker SMP"
+pkgdesc="Prism-inspired multi-instance Minecraft launcher with MS/Offline auth, pack import, Modrinth browser, and Banker SMP sync"
 arch=('x86_64')
 url="https://github.com/mynameisgrass/grass-launcher"
 license=('MIT')

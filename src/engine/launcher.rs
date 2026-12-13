@@ -1,111 +1,511 @@
-use crate::engine::{fabric, java, mojang, modrinth, servers_dat};
-use crate::models::{base_data_dir, LauncherConfig, NodeManifest, UiEvent};
+use crate::engine::{accounts, importers, java, loaders, modrinth, mojang, servers_dat};
+use crate::models::{
+    base_data_dir, AccountKind, InstanceConfig, InstalledAsset, InstalledMod, LauncherConfig,
+    MinecraftAccount, ModLoader, NodeManifest, ScreenshotEntry, UiEvent, WorldEntry,
+};
 use reqwest::Client;
+use serde::Deserialize;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
+use zip::ZipArchive;
 
-pub fn offline_uuid_hex(username: &str) -> String {
-    let input = format!("OfflinePlayer:{}", username);
-    let mut bytes = md5::compute(input.as_bytes()).0;
-    bytes[6] = (bytes[6] & 0x0f) | 0x30; // UUID version 3
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // IETF variant
-    hex::encode(bytes)
+#[derive(Deserialize)]
+struct FabricModJson {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    icon: Option<serde_json::Value>,
 }
 
-pub fn instance_dir_for(mc_version: &str, use_fabric: bool) -> PathBuf {
-    let suffix = if use_fabric { "fabric" } else { "vanilla" };
-    base_data_dir()
-        .join("instances")
-        .join(format!("{}-{}", mc_version, suffix))
-}
-
-pub async fn prepare_and_launch(
-    client: Client,
-    cfg: LauncherConfig,
-    manifest: NodeManifest,
-    tx: UnboundedSender<UiEvent>,
-) -> Result<(), String> {
-    let username = cfg.username.trim();
-    if username.is_empty() || username.len() > 16 || !username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err("Username must be 1–16 alphanumeric/underscore characters.".into());
+pub fn ensure_default_smp_instance(instances_root: &Path, manifest: &NodeManifest) -> Vec<InstanceConfig> {
+    let existing = importers::load_all_instances(instances_root);
+    if !existing.is_empty() {
+        return existing;
     }
 
-    let root = base_data_dir();
-    let mc_dir = root.join("minecraft");
-    let runtimes_dir = root.join("runtimes");
-    let inst_dir = instance_dir_for(&cfg.selected_version, cfg.use_fabric);
-    tokio::fs::create_dir_all(&mc_dir).await.map_err(|e| e.to_string())?;
-    tokio::fs::create_dir_all(&inst_dir).await.map_err(|e| e.to_string())?;
+    let inst = InstanceConfig {
+        id: "banker-smp".to_string(),
+        name: "Banker SMP".to_string(),
+        group: "Featured Server".to_string(),
+        mc_version: manifest.recommended_version.clone(),
+        loader: ModLoader::Fabric,
+        loader_version: None,
+        icon_key: "banker".to_string(),
+        icon_url: None,
+        java_override: None,
+        ram_mb_override: None,
+        jvm_args_override: None,
+        play_time_secs: 0,
+        last_played_at: None,
+        modrinth_project_id: None,
+        notes: manifest.motd.clone(),
+        is_managed_smp: true,
+    };
 
-    // 1. Java
-    let java_major = java::required_java_major(&cfg.selected_version);
-    let java_bin = java::ensure_java(&client, &runtimes_dir, java_major, &tx).await?;
+    if importers::save_instance_config(instances_root, &inst).is_ok() {
+        let mc_dir = inst.minecraft_dir(instances_root);
+        let _ = servers_dat::ensure_servers_dat(&mc_dir, &manifest.servers);
+    }
+    importers::load_all_instances(instances_root)
+}
 
-    // 2. Mojang Minecraft + Libraries + Assets
-    let mc_install = mojang::install_minecraft(&client, &mc_dir, &cfg.selected_version, &tx).await?;
+pub fn create_new_instance(
+    instances_root: &Path,
+    name: &str,
+    mc_version: &str,
+    loader: ModLoader,
+    group: &str,
+    notes: &str,
+) -> Result<InstanceConfig, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("Instance name cannot be empty.".to_string());
+    }
+    let id = importers::unique_instance_id(instances_root, clean_name);
+    let inst = InstanceConfig {
+        id,
+        name: clean_name.to_string(),
+        group: if group.trim().is_empty() {
+            "Ungrouped".to_string()
+        } else {
+            group.trim().to_string()
+        },
+        mc_version: mc_version.trim().to_string(),
+        loader,
+        loader_version: None,
+        icon_key: loader.display_name().to_lowercase(),
+        icon_url: None,
+        java_override: None,
+        ram_mb_override: None,
+        jvm_args_override: None,
+        play_time_secs: 0,
+        last_played_at: None,
+        modrinth_project_id: None,
+        notes: notes.to_string(),
+        is_managed_smp: false,
+    };
+    importers::save_instance_config(instances_root, &inst)?;
+    Ok(inst)
+}
 
-    // 3. Fabric Loader (optional)
-    let mut main_class = mc_install.version_detail.main_class.clone();
-    let mut classpath_jars: Vec<PathBuf> = Vec::new();
-    let mut seen_coords: HashSet<String> = HashSet::new();
+pub fn delete_instance(instances_root: &Path, id: &str) -> Result<(), String> {
+    let dir = instances_root.join(id);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("Failed removing instance: {}", e))?;
+    }
+    Ok(())
+}
 
-    if cfg.use_fabric {
-        match fabric::install_fabric(&client, &mc_dir, &cfg.selected_version, &tx).await {
-            Ok(fab) => {
-                main_class = fab.main_class;
-                for j in fab.extra_jars {
-                    if let Some(name) = j.file_name().map(|s| s.to_string_lossy().to_string()) {
-                        seen_coords.insert(name);
-                    }
-                    classpath_jars.push(j);
-                }
-            }
-            Err(e) => {
-                return Err(format!("Fabric install failed: {e}. Uncheck Fabric to run Vanilla."));
-            }
+pub fn duplicate_instance(instances_root: &Path, src: &InstanceConfig) -> Result<InstanceConfig, String> {
+    let new_name = format!("{} (Copy)", src.name);
+    let new_id = importers::unique_instance_id(instances_root, &new_name);
+    let mut cloned = src.clone();
+    cloned.id = new_id;
+    cloned.name = new_name;
+    cloned.is_managed_smp = false;
+    cloned.play_time_secs = 0;
+    cloned.last_played_at = None;
+
+    importers::save_instance_config(instances_root, &cloned)?;
+    let src_mc = src.minecraft_dir(instances_root);
+    let dst_mc = cloned.minecraft_dir(instances_root);
+    if src_mc.is_dir() {
+        copy_dir_recursive(&src_mc, &dst_mc)?;
+    }
+    Ok(cloned)
+}
+
+pub fn set_instance_icon(
+    instances_root: &Path,
+    inst: &mut InstanceConfig,
+    icon_src: &Path,
+) -> Result<(), String> {
+    let dest = inst.instance_dir(instances_root).join("custom_icon.png");
+    std::fs::copy(icon_src, &dest).map_err(|e| format!("Failed copying icon: {}", e))?;
+    inst.icon_key = "custom:custom_icon.png".to_string();
+    importers::save_instance_config(instances_root, inst)?;
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else if p.is_file() {
+            std::fs::copy(&p, &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn toggle_disabled_file(path: &Path) -> Result<PathBuf, String> {
+    let s = path.to_string_lossy().to_string();
+    let new_path = if let Some(stripped) = s.strip_suffix(".disabled") {
+        PathBuf::from(stripped)
+    } else {
+        PathBuf::from(format!("{}.disabled", s))
+    };
+    std::fs::rename(path, &new_path).map_err(|e| format!("Rename failed: {}", e))?;
+    Ok(new_path)
+}
+
+pub fn scan_instance_contents(
+    instance: &InstanceConfig,
+    instances_root: &Path,
+) -> (
+    Vec<InstalledMod>,
+    Vec<InstalledAsset>,
+    Vec<InstalledAsset>,
+    Vec<ScreenshotEntry>,
+    Vec<WorldEntry>,
+) {
+    let mc_dir = instance.minecraft_dir(instances_root);
+    let mods = scan_mods_dir(&mc_dir.join("mods"));
+    let resourcepacks = scan_assets_dir(&mc_dir.join("resourcepacks"));
+    let shaders = scan_assets_dir(&mc_dir.join("shaderpacks"));
+    let screenshots = scan_screenshots_dir(&mc_dir.join("screenshots"));
+    let worlds = scan_worlds_dir(&mc_dir.join("saves"));
+    (mods, resourcepacks, shaders, screenshots, worlds)
+}
+
+fn scan_mods_dir(dir: &Path) -> Vec<InstalledMod> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let enabled = fname.ends_with(".jar");
+        let disabled = fname.ends_with(".jar.disabled");
+        if !enabled && !disabled {
+            continue;
+        }
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let (mod_name, version, description, icon_bytes) = read_jar_metadata(&p, &fname);
+        out.push(InstalledMod {
+            file_name: fname,
+            path: p,
+            enabled,
+            size_bytes,
+            mod_name,
+            version,
+            description,
+            icon_bytes,
+        });
+    }
+    out.sort_by(|a, b| a.mod_name.to_lowercase().cmp(&b.mod_name.to_lowercase()));
+    out
+}
+
+fn read_jar_metadata(
+    path: &Path,
+    fallback_name: &str,
+) -> (String, String, String, Option<Vec<u8>>) {
+    let fallback_clean = fallback_name
+        .trim_end_matches(".disabled")
+        .trim_end_matches(".jar")
+        .to_string();
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return (fallback_clean, String::new(), String::new(), None);
+    };
+    let Ok(mut zip) = ZipArchive::new(file) else {
+        return (fallback_clean, String::new(), String::new(), None);
+    };
+
+    // 1. Try fabric.mod.json
+    let fmj_text = zip.by_name("fabric.mod.json").ok().and_then(|mut f| {
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok().map(|_| s)
+    });
+    if let Some(raw) = fmj_text {
+        if let Ok(meta) = serde_json::from_str::<FabricModJson>(&raw) {
+            let icon_rel = meta.icon.and_then(|v| match v {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Object(map) => map
+                    .values()
+                    .next()
+                    .and_then(|val| val.as_str().map(String::from)),
+                _ => None,
+            });
+            let icon_bytes = icon_rel.and_then(|rel| read_zip_bytes(&mut zip, rel.trim_start_matches('/')));
+            return (
+                meta.name.filter(|s| !s.is_empty()).unwrap_or(fallback_clean),
+                meta.version.unwrap_or_default(),
+                meta.description.unwrap_or_default(),
+                icon_bytes,
+            );
         }
     }
 
+    // 2. Try META-INF/neoforge.mods.toml or META-INF/mods.toml
+    for toml_path in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
+        let toml_text = zip.by_name(toml_path).ok().and_then(|mut f| {
+            let mut s = String::new();
+            f.read_to_string(&mut s).ok().map(|_| s)
+        });
+        if let Some(raw) = toml_text {
+            let mut name = None;
+            let mut ver = None;
+            let mut logo = None;
+            for line in raw.lines() {
+                let t = line.trim();
+                if let Some((k, v)) = t.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    match key {
+                        "displayName" if name.is_none() => name = Some(val),
+                        "version" if ver.is_none() => ver = Some(val),
+                        "logoFile" if logo.is_none() => logo = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            let icon_bytes = logo.and_then(|rel| read_zip_bytes(&mut zip, rel.trim_start_matches('/')));
+            return (
+                name.unwrap_or(fallback_clean),
+                ver.unwrap_or_default(),
+                String::new(),
+                icon_bytes,
+            );
+        }
+    }
+
+    (fallback_clean, String::new(), String::new(), None)
+}
+
+fn read_zip_bytes(zip: &mut ZipArchive<std::fs::File>, inner_path: &str) -> Option<Vec<u8>> {
+    let mut f = zip.by_name(inner_path).ok()?;
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() && buf.len() <= 2 * 1024 * 1024 {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn scan_assets_dir(dir: &Path) -> Vec<InstalledAsset> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') {
+            continue;
+        }
+        let enabled = !fname.ends_with(".disabled");
+        let size_bytes = if p.is_file() {
+            entry.metadata().map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        out.push(InstalledAsset {
+            file_name: fname,
+            path: p,
+            enabled,
+            size_bytes,
+        });
+    }
+    out.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    out
+}
+
+fn scan_screenshots_dir(dir: &Path) -> Vec<ScreenshotEntry> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let lower = fname.to_lowercase();
+        if !lower.ends_with(".png") && !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let modified_secs = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let size_bytes = meta.map(|m| m.len()).unwrap_or(0);
+        out.push(ScreenshotEntry {
+            file_name: fname,
+            path: p,
+            modified_secs,
+            size_bytes,
+        });
+    }
+    out.sort_by(|a, b| b.modified_secs.cmp(&a.modified_secs));
+    out
+}
+
+fn scan_worlds_dir(dir: &Path) -> Vec<WorldEntry> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let folder_name = entry.file_name().to_string_lossy().to_string();
+        let size_bytes = dir_size_shallow(&p);
+        out.push(WorldEntry {
+            folder_name,
+            path: p,
+            size_bytes,
+        });
+    }
+    out.sort_by(|a, b| a.folder_name.to_lowercase().cmp(&b.folder_name.to_lowercase()));
+    out
+}
+
+fn dir_size_shallow(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            } else if p.is_dir() {
+                total += dir_size_shallow(&p);
+            }
+        }
+    }
+    total
+}
+
+pub async fn launch_instance(
+    client: Client,
+    cfg: LauncherConfig,
+    instance: InstanceConfig,
+    account: MinecraftAccount,
+    manifest: NodeManifest,
+    mut kill_rx: oneshot::Receiver<()>,
+    tx: UnboundedSender<UiEvent>,
+) -> Result<u64, String> {
+    let active_account = match account.kind {
+        AccountKind::Offline => account,
+        AccountKind::Microsoft => {
+            accounts::refresh_microsoft_account_if_needed(&client, &account, &cfg.msa_client_id, &tx)
+                .await?
+        }
+    };
+
+    let root = base_data_dir();
+    let mc_shared_dir = root.join("minecraft");
+    let runtimes_dir = root.join("runtimes");
+    let instances_root = root.join("instances");
+    let inst_mc_dir = instance.minecraft_dir(&instances_root);
+
+    tokio::fs::create_dir_all(&mc_shared_dir).await.map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(&inst_mc_dir).await.map_err(|e| e.to_string())?;
+
+    // 1. Resolve Java Runtime
+    let java_bin = if let Some(ov) = instance.java_override.as_deref().filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(ov.trim())
+    } else if !cfg.java_path_override.trim().is_empty() {
+        PathBuf::from(cfg.java_path_override.trim())
+    } else {
+        let major = java::required_java_major(&instance.mc_version);
+        java::ensure_java(&client, &runtimes_dir, major, &tx).await?
+    };
+
+    // 2. Mojang Minecraft + Libraries + Assets (shared under base_data_dir()/minecraft)
+    let mc_install = mojang::install_minecraft(&client, &mc_shared_dir, &instance.mc_version, &tx).await?;
+
+    // 3. Mod Loader (Vanilla / Fabric / Quilt / NeoForge / Forge)
+    let loader_res = loaders::install_loader(
+        &client,
+        &mc_shared_dir,
+        &instance.mc_version,
+        instance.loader,
+        instance.loader_version.as_deref(),
+        &java_bin,
+        &tx,
+    )
+    .await?;
+
+    let main_class = loader_res
+        .main_class
+        .unwrap_or_else(|| mc_install.version_detail.main_class.clone());
+    let mut classpath_jars: Vec<PathBuf> = Vec::new();
+    let mut seen_jars: HashSet<String> = HashSet::new();
+
+    for j in loader_res.extra_jars {
+        if let Some(name) = j.file_name().map(|s| s.to_string_lossy().to_string()) {
+            seen_jars.insert(name);
+        }
+        classpath_jars.push(j);
+    }
     for j in mc_install.library_jars {
         let name = j.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        // Avoid duplicate ASM/Mixin jars when Fabric provides newer ones
-        if !seen_coords.contains(&name) {
+        if !seen_jars.contains(&name) {
             classpath_jars.push(j);
         }
     }
     classpath_jars.push(mc_install.client_jar.clone());
 
-    // 4. Optimization + Extra Modrinth Mods
-    if cfg.use_fabric {
-        let mut mod_slugs: Vec<String> = manifest
-            .optimization_mods
-            .iter()
-            .filter(|m| m.required || cfg.enabled_mods.contains(&m.slug))
-            .map(|m| m.slug.clone())
-            .collect();
-        for extra in &cfg.extra_mods {
-            if !mod_slugs.contains(extra) {
-                mod_slugs.push(extra.clone());
+    // 4. Managed Banker SMP server sync + first-time optimization mods
+    if instance.is_managed_smp {
+        let _ = servers_dat::ensure_servers_dat(&inst_mc_dir, &manifest.servers);
+        let mods_dir = inst_mc_dir.join("mods");
+        let has_any_mod = std::fs::read_dir(&mods_dir)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(false);
+        if !has_any_mod && instance.loader != ModLoader::Vanilla {
+            let mut mod_slugs: Vec<String> = manifest
+                .optimization_mods
+                .iter()
+                .filter(|m| m.required || m.default || cfg.selected_mods.contains(&m.slug))
+                .map(|m| m.slug.clone())
+                .collect();
+            if mod_slugs.is_empty() {
+                mod_slugs = cfg.selected_mods.clone();
+            }
+            if !mod_slugs.is_empty() {
+                modrinth::install_modrinth_mods(
+                    &client,
+                    &mods_dir,
+                    &instance.mc_version,
+                    instance.loader,
+                    &mod_slugs,
+                    &tx,
+                )
+                .await?;
             }
         }
-        if !mod_slugs.is_empty() {
-            let mods_dir = inst_dir.join("mods");
-            modrinth::install_modrinth_mods(&client, &mods_dir, &cfg.selected_version, &mod_slugs, &tx).await?;
-        }
     }
 
-    // 5. Auto-add Banker SMP server entry
-    if cfg.auto_add_servers {
-        let _ = servers_dat::ensure_servers_dat(&inst_dir, &manifest.servers);
-    }
-
-    // 6. Launch Minecraft process
+    // 5. Launch Java Minecraft process
     let _ = tx.send(UiEvent::Progress {
-        stage: format!("Launching Minecraft {} as {}...", cfg.selected_version, username),
+        stage: format!("Launching '{}' ({}) as {}...", instance.name, instance.mc_version, active_account.username),
         fraction: 1.0,
         detail: main_class.clone(),
     });
@@ -117,35 +517,67 @@ pub async fn prepare_and_launch(
         .collect::<Vec<_>>()
         .join(sep);
 
+    let ram_mb = instance.ram_mb_override.unwrap_or(cfg.ram_mb).max(1024);
+    let jvm_extra = instance
+        .jvm_args_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cfg.jvm_args);
+
     let mut cmd = Command::new(&java_bin);
-    cmd.current_dir(&inst_dir);
-    cmd.arg(format!("-Xms512M"));
-    cmd.arg(format!("-Xmx{}M", cfg.ram_mb.max(1024)));
-    for extra_arg in cfg.jvm_args.split_whitespace() {
-        cmd.arg(extra_arg);
+    cmd.current_dir(&inst_mc_dir);
+    cmd.arg("-Xms512M");
+    cmd.arg(format!("-Xmx{}M", ram_mb));
+    for arg in jvm_extra.split_whitespace() {
+        cmd.arg(arg);
+    }
+    for arg in &loader_res.extra_jvm_args {
+        cmd.arg(arg);
     }
     cmd.arg(format!("-Djava.library.path={}", mc_install.natives_dir.display()));
     cmd.arg("-Dminecraft.launcher.brand=GrassLauncher");
-    cmd.arg("-Dminecraft.launcher.version=1.0.0");
+    cmd.arg("-Dminecraft.launcher.version=2.0.0");
     cmd.arg("-cp").arg(cp);
     cmd.arg(&main_class);
-    cmd.arg("--username").arg(username);
-    cmd.arg("--version").arg(&cfg.selected_version);
-    cmd.arg("--gameDir").arg(&inst_dir);
+    cmd.arg("--username").arg(&active_account.username);
+    cmd.arg("--version").arg(&instance.mc_version);
+    cmd.arg("--gameDir").arg(&inst_mc_dir);
     cmd.arg("--assetsDir").arg(&mc_install.assets_dir);
     cmd.arg("--assetIndex").arg(&mc_install.version_detail.asset_index.id);
-    cmd.arg("--uuid").arg(offline_uuid_hex(username));
-    cmd.arg("--accessToken").arg("0");
-    cmd.arg("--userType").arg("legacy");
-    cmd.arg("--versionType").arg("Grass Launcher");
+    cmd.arg("--uuid").arg(&active_account.uuid);
+    cmd.arg("--accessToken")
+        .arg(active_account.mc_access_token.as_deref().unwrap_or("0"));
+    cmd.arg("--userType").arg(match active_account.kind {
+        AccountKind::Microsoft => "msa",
+        AccountKind::Offline => "legacy",
+    });
+    cmd.arg("--versionType").arg("Grass Launcher 2.0");
+    for arg in &loader_res.extra_game_args {
+        cmd.arg(arg);
+    }
 
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| format!("Failed spawning Java: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Failed spawning Java: {}", e))?;
     let pid = child.id().unwrap_or(0);
-    let _ = tx.send(UiEvent::GameStarted(pid));
-    let _ = tx.send(UiEvent::Log(format!("Minecraft started (PID {}) as '{}'!", pid, username)));
+    let started_at = Instant::now();
+
+    let _ = tx.send(UiEvent::GameStarted {
+        instance_id: instance.id.clone(),
+        pid,
+    });
+    let _ = tx.send(UiEvent::Log(format!(
+        "[Launch] '{}' started (PID {}, {}) as '{}' ({})",
+        instance.name,
+        pid,
+        instance.loader.display_name(),
+        active_account.username,
+        match active_account.kind {
+            AccountKind::Microsoft => "Microsoft",
+            AccountKind::Offline => "Offline",
+        }
+    )));
 
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
@@ -166,23 +598,40 @@ pub async fn prepare_and_launch(
         });
     }
 
-    let status = child.wait().await.ok().and_then(|s| s.code());
-    let _ = tx.send(UiEvent::GameExited(status));
-    Ok(())
+    tokio::select! {
+        status_res = child.wait() => {
+            if let Ok(status) = status_res {
+                let _ = tx.send(UiEvent::Log(format!("[Exit] Instance '{}' exited with {:?}", instance.name, status.code())));
+            }
+        }
+        _ = &mut kill_rx => {
+            let _ = child.kill().await;
+            let _ = tx.send(UiEvent::Log(format!("[Kill] Terminated '{}'", instance.name)));
+        }
+    }
+
+    let elapsed = started_at.elapsed().as_secs();
+    let mut updated = instance.clone();
+    if updated.loader_version.is_none() {
+        updated.loader_version = loader_res.loader_version;
+    }
+    updated.play_time_secs = updated.play_time_secs.saturating_add(elapsed);
+    updated.last_played_at = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
+    let _ = importers::save_instance_config(&instances_root, &updated);
+
+    Ok(elapsed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{java, mojang, servers_dat};
-    use crate::models::ServerEntry;
+    use crate::engine::accounts::offline_uuid_hex;
 
     #[test]
     fn offline_uuid_matches_mojang_v3() {
-        // Standard Notch offline UUID check
         let uuid = offline_uuid_hex("Notch");
         assert_eq!(uuid.len(), 32);
-        assert_eq!(&uuid[12..13], "3"); // version 3
+        assert_eq!(&uuid[12..13], "3");
     }
 
     #[test]
@@ -204,15 +653,46 @@ mod tests {
     fn writes_servers_dat_nbt() {
         let tmp = std::env::temp_dir().join("grass_launcher_test_nbt");
         let _ = std::fs::remove_dir_all(&tmp);
-        let servers = vec![ServerEntry {
+        let servers = vec![crate::models::ServerEntry {
             name: "Banker SMP".into(),
             ip: "cheerleader-griffin.tun.ply.gg".into(),
             bedrock: "cheerleader-swoop.tun.ply.gg:5930".into(),
         }];
         servers_dat::ensure_servers_dat(&tmp, &servers).unwrap();
         let bytes = std::fs::read(tmp.join("servers.dat")).unwrap();
-        assert_eq!(bytes[0], 10); // root TAG_Compound
-        assert!(bytes.windows(b"cheerleader-griffin.tun.ply.gg".len()).any(|w| w == b"cheerleader-griffin.tun.ply.gg"));
+        assert_eq!(bytes[0], 10);
+        assert!(bytes
+            .windows(b"cheerleader-griffin.tun.ply.gg".len())
+            .any(|w| w == b"cheerleader-griffin.tun.ply.gg"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn create_and_load_instance_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("grass_inst_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let inst = create_new_instance(&tmp, "Create Sky", "1.21.1", ModLoader::NeoForge, "Tech", "Test").unwrap();
+        let all = importers::load_all_instances(&tmp);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, inst.id);
+        assert_eq!(all[0].loader, ModLoader::NeoForge);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn duplicate_instance_clones_config_and_files() {
+        let tmp = std::env::temp_dir().join(format!("grass_dup_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let inst = create_new_instance(&tmp, "Original", "1.21.4", ModLoader::Fabric, "Custom", "Hi").unwrap();
+        let mods_dir = inst.minecraft_dir(&tmp).join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        std::fs::write(mods_dir.join("dummy.jar"), b"abc").unwrap();
+
+        let copy = duplicate_instance(&tmp, &inst).unwrap();
+        assert_eq!(copy.name, "Original (Copy)");
+        assert!(copy.minecraft_dir(&tmp).join("mods/dummy.jar").is_file());
+        let all = importers::load_all_instances(&tmp);
+        assert_eq!(all.len(), 2);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
