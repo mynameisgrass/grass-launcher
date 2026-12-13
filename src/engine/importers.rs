@@ -412,6 +412,8 @@ async fn import_mrpack_bytes(
         modrinth_project_id,
         notes: index.summary.unwrap_or_default(),
         is_managed_smp: false,
+        unsup_url: None,
+        unsup_flavors: HashMap::new(),
     };
 
     let mc_dir = cfg.minecraft_dir(instances_root);
@@ -565,7 +567,7 @@ fn import_prism_bytes(
     let notes = cfg_map.get("notes").cloned().unwrap_or_default();
 
     let id = unique_instance_id(instances_root, &name);
-    let inst = InstanceConfig {
+    let mut inst = InstanceConfig {
         id,
         name: name.clone(),
         group: "Imported".to_string(),
@@ -582,6 +584,8 @@ fn import_prism_bytes(
         modrinth_project_id: None,
         notes,
         is_managed_smp: false,
+        unsup_url: None,
+        unsup_flavors: HashMap::new(),
     };
 
     let mc_dir = inst.minecraft_dir(instances_root);
@@ -617,6 +621,19 @@ fn import_prism_bytes(
                 fraction: (i + 1) as f32 / total as f32,
                 detail: format!("{} files extracted", copied),
             });
+        }
+    }
+
+    let ini_path = mc_dir.join("unsup.ini");
+    if ini_path.is_file() {
+        if let Ok(ini_raw) = std::fs::read_to_string(&ini_path) {
+            let parsed = crate::engine::unsup::parse_unsup_ini(&ini_raw);
+            if !parsed.source.is_empty() {
+                inst.unsup_url = Some(parsed.source);
+                inst.unsup_flavors = parsed.default_flavors;
+                inst.group = "Auto-Updating (unsup)".to_string();
+                let _ = save_instance_config(instances_root, &inst);
+            }
         }
     }
 
@@ -695,6 +712,8 @@ async fn import_curseforge_bytes(
         modrinth_project_id: None,
         notes: format!("CurseForge {} by {}", manifest.version, manifest.author),
         is_managed_smp: false,
+        unsup_url: None,
+        unsup_flavors: HashMap::new(),
     };
 
     let mc_dir = inst.minecraft_dir(instances_root);

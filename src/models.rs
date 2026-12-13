@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_NODE_URL: &str = "https://cloud1.tailddbdaf.ts.net/proj/grass-launcher/manifest.json";
+pub const DEFAULT_AERO_UNSUP_URL: &str = "https://cloud1.tailddbdaf.ts.net/proj/packs/grass-aero/unsup.ini";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeManifest {
@@ -163,6 +165,10 @@ pub struct InstanceConfig {
     pub notes: String,
     #[serde(default)]
     pub is_managed_smp: bool,
+    #[serde(default)]
+    pub unsup_url: Option<String>,
+    #[serde(default)]
+    pub unsup_flavors: HashMap<String, String>,
 }
 
 fn default_group() -> String {
@@ -342,6 +348,47 @@ impl Default for LauncherConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsupChoiceMeta {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsupFlavorGroupMeta {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub side: String,
+    #[serde(default)]
+    pub choices: Vec<UnsupChoiceMeta>,
+    #[serde(default)]
+    pub default_choice: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsupPackMeta {
+    pub name: String,
+    pub version: String,
+    pub mc_version: String,
+    pub neoforge_version: Option<String>,
+    pub mod_count: usize,
+    pub flavor_groups: Vec<UnsupFlavorGroupMeta>,
+    pub index_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnsupSyncResult {
+    pub updated_files: usize,
+    pub skipped_files: usize,
+    pub removed_files: usize,
+    pub meta: UnsupPackMeta,
+}
+
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     NodeManifestLoaded(NodeManifest, bool),
@@ -391,6 +438,14 @@ pub enum UiEvent {
         rgba: Vec<u8>,
     },
     TextureFailed(String),
+    UnsupMetaLoaded {
+        instance_id: String,
+        res: Result<UnsupPackMeta, String>,
+    },
+    UnsupSyncFinished {
+        instance_id: String,
+        res: Result<UnsupSyncResult, String>,
+    },
 }
 
 pub fn base_data_dir() -> PathBuf {

@@ -4,11 +4,11 @@ mod engine;
 mod models;
 mod textures;
 
-use crate::engine::{accounts, importers, launcher, modrinth, node};
+use crate::engine::{accounts, importers, launcher, modrinth, node, unsup};
 use crate::models::{
     base_data_dir, AccountKind, AccountsStore, InstanceConfig, InstalledAsset, InstalledMod,
     LauncherConfig, MinecraftAccount, ModLoader, ModSearchResult, ModrinthProjectType,
-    NodeManifest, ScreenshotEntry, ServerEntry, UiEvent, WorldEntry,
+    NodeManifest, ScreenshotEntry, ServerEntry, UiEvent, UnsupPackMeta, WorldEntry,
 };
 use crate::textures::{LocalImageSource, TextureCache};
 use eframe::egui::{
@@ -16,7 +16,7 @@ use eframe::egui::{
     TextureId, Vec2,
 };
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -26,7 +26,7 @@ fn main() -> eframe::Result<()> {
     let icon = build_app_icon();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Grass Launcher 2.0")
+            .with_title("Grass Launcher 2.1")
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([900.0, 580.0])
             .with_icon(Arc::new(icon)),
@@ -76,6 +76,7 @@ fn build_app_icon() -> egui::IconData {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceView {
+    Home,
     Instances,
     ModrinthBrowser,
     EditInstance,
@@ -99,6 +100,7 @@ struct NewInstanceDraft {
     group: String,
     mc_version: String,
     loader: ModLoader,
+    unsup_url: String,
     notes: String,
 }
 
@@ -163,6 +165,9 @@ struct GrassApp {
     confirm_delete_id: Option<String>,
     show_console_drawer: bool,
     busy_pack_op: bool,
+    unsup_meta_cache: HashMap<String, UnsupPackMeta>,
+    unsup_meta_loading: HashSet<String>,
+    unsup_meta_errors: HashMap<String, String>,
 
     running: Option<RunningState>,
     progress_stage: String,
@@ -196,12 +201,19 @@ impl GrassApp {
             .selected_instance_id
             .clone()
             .filter(|id| instances.iter().any(|i| &i.id == id))
+            .or_else(|| {
+                instances
+                    .iter()
+                    .find(|i| i.id == "grass-aero-unsup")
+                    .map(|i| i.id.clone())
+            })
             .or_else(|| instances.first().map(|i| i.id.clone()));
 
         let start_view = match std::env::args().collect::<Vec<_>>().windows(2).find(|w| w[0] == "--view").map(|w| w[1].as_str()) {
+            Some("instances") => WorkspaceView::Instances,
             Some("modrinth") => WorkspaceView::ModrinthBrowser,
             Some("edit") => WorkspaceView::EditInstance,
-            _ => WorkspaceView::Instances,
+            _ => WorkspaceView::Home,
         };
 
         let mut app = Self {
@@ -238,8 +250,9 @@ impl GrassApp {
                 open: false,
                 name: String::new(),
                 group: "Custom".to_string(),
-                mc_version: "1.21.4".to_string(),
-                loader: ModLoader::Fabric,
+                mc_version: "1.21.1".to_string(),
+                loader: ModLoader::NeoForge,
+                unsup_url: String::new(),
                 notes: String::new(),
             },
             show_accounts_modal: false,
@@ -249,17 +262,21 @@ impl GrassApp {
             confirm_delete_id: None,
             show_console_drawer: false,
             busy_pack_op: false,
+            unsup_meta_cache: HashMap::new(),
+            unsup_meta_loading: HashSet::new(),
+            unsup_meta_errors: HashMap::new(),
             running: None,
             progress_stage: "Ready".to_string(),
             progress_fraction: 0.0,
-            progress_detail: "Select an instance or browse Modrinth".to_string(),
-            logs: vec!["[Grass Launcher 2.0] Initialized Prism-compatible instance engine.".to_string()],
+            progress_detail: "Select an instance, customize unsup flavors, or browse Modrinth".to_string(),
+            logs: vec!["[Grass Launcher 2.1] Initialized Prism + unsup Packwiz instance engine.".to_string()],
             banner_error: None,
             banner_info: None,
         };
 
         app.refresh_node_manifest();
         app.refresh_selected_instance_details();
+        app.refresh_selected_unsup_meta();
         app.trigger_modrinth_search();
         app
     }
@@ -298,6 +315,58 @@ impl GrassApp {
         self.config.selected_instance_id = self.selected_instance_id.clone();
         self.save_cfg();
         self.refresh_selected_instance_details();
+        self.refresh_selected_unsup_meta();
+    }
+
+    fn refresh_selected_unsup_meta(&mut self) {
+        let Some(inst) = self.selected_instance().cloned() else {
+            return;
+        };
+        let Some(url) = inst.unsup_url.clone().filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        if self.unsup_meta_loading.contains(&inst.id) {
+            return;
+        }
+        self.unsup_meta_loading.insert(inst.id.clone());
+        self.unsup_meta_errors.remove(&inst.id);
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let inst_id = inst.id.clone();
+        self.rt.spawn(async move {
+            let res = unsup::fetch_pack_meta(&client, &url).await;
+            let _ = tx.send(UiEvent::UnsupMetaLoaded {
+                instance_id: inst_id,
+                res,
+            });
+        });
+    }
+
+    fn trigger_unsup_sync(&mut self, inst: InstanceConfig) {
+        let Some(url) = inst.unsup_url.clone().filter(|s| !s.trim().is_empty()) else {
+            self.banner_error = Some("No unsup URL configured on this instance.".to_string());
+            return;
+        };
+        if self.busy_pack_op || self.running.is_some() {
+            return;
+        }
+        self.busy_pack_op = true;
+        self.banner_error = None;
+        self.banner_info = None;
+        self.progress_stage = format!("Syncing {}...", inst.name);
+        self.progress_fraction = 0.05;
+        let client = self.client.clone();
+        let mc_dir = inst.minecraft_dir(&self.instances_root());
+        let tx = self.tx.clone();
+        let inst_id = inst.id.clone();
+        let flavors = inst.unsup_flavors.clone();
+        self.rt.spawn(async move {
+            let res = unsup::sync_instance(&client, &mc_dir, &url, &flavors, &tx).await;
+            let _ = tx.send(UiEvent::UnsupSyncFinished {
+                instance_id: inst_id,
+                res,
+            });
+        });
     }
 
     fn refresh_selected_instance_details(&mut self) {
@@ -720,6 +789,40 @@ impl GrassApp {
                 UiEvent::TextureFailed(key) => {
                     self.textures.on_failed(key);
                 }
+                UiEvent::UnsupMetaLoaded { instance_id, res } => {
+                    self.unsup_meta_loading.remove(&instance_id);
+                    match res {
+                        Ok(meta) => {
+                            self.unsup_meta_errors.remove(&instance_id);
+                            self.unsup_meta_cache.insert(instance_id, meta);
+                        }
+                        Err(e) => {
+                            self.unsup_meta_errors.insert(instance_id, e);
+                        }
+                    }
+                }
+                UiEvent::UnsupSyncFinished { instance_id, res } => {
+                    self.busy_pack_op = false;
+                    self.progress_fraction = 0.0;
+                    self.progress_stage = "Ready".to_string();
+                    match res {
+                        Ok(sync_res) => {
+                            self.banner_info = Some(format!(
+                                "unsup synced '{}' v{}: {} updated, {} skipped, {} removed.",
+                                sync_res.meta.name,
+                                sync_res.meta.version,
+                                sync_res.updated_files,
+                                sync_res.skipped_files,
+                                sync_res.removed_files
+                            ));
+                            self.unsup_meta_cache.insert(instance_id, sync_res.meta);
+                            self.refresh_selected_instance_details();
+                        }
+                        Err(e) => {
+                            self.banner_error = Some(e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -733,6 +836,7 @@ impl eframe::App for GrassApp {
             || self.browser_loading
             || self.msa_state.in_progress
             || !self.manifest_online
+            || !self.unsup_meta_loading.is_empty()
             || self.textures.has_pending()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
@@ -747,6 +851,7 @@ impl eframe::App for GrassApp {
             .show(ctx, |ui| {
                 self.render_banners(ui);
                 match self.view {
+                    WorkspaceView::Home => self.render_home_workspace(ui),
                     WorkspaceView::Instances => self.render_instances_workspace(ui),
                     WorkspaceView::ModrinthBrowser => self.render_modrinth_browser(ui),
                     WorkspaceView::EditInstance => self.render_edit_instance(ui),
@@ -778,6 +883,7 @@ impl GrassApp {
                 let acc_open = self.show_accounts_modal;
                 let set_open = self.show_settings_modal;
 
+                let mut click_home = false;
                 let mut click_instances = false;
                 let mut click_add = false;
                 let mut click_import = false;
@@ -797,10 +903,13 @@ impl GrassApp {
                                 .size(15.0)
                                 .color(Color32::from_rgb(225, 240, 225)),
                         );
-                        ui.label(RichText::new("v2.0").size(11.0).color(Color32::from_rgb(120, 175, 125)));
+                        ui.label(RichText::new("v2.1").size(11.0).color(Color32::from_rgb(120, 175, 125)));
 
                         ui.separator();
 
+                        if toolbar_tab(ui, "Start Menu", cur_view == WorkspaceView::Home).clicked() {
+                            click_home = true;
+                        }
                         if toolbar_tab(ui, "Instances", cur_view == WorkspaceView::Instances).clicked() {
                             click_instances = true;
                         }
@@ -852,6 +961,10 @@ impl GrassApp {
                     },
                 );
 
+                if click_home {
+                    self.view = WorkspaceView::Home;
+                    self.refresh_selected_unsup_meta();
+                }
                 if click_instances {
                     self.view = WorkspaceView::Instances;
                 }
@@ -860,8 +973,9 @@ impl GrassApp {
                         open: true,
                         name: String::new(),
                         group: "Custom".to_string(),
-                        mc_version: self.manifest.recommended_version.clone(),
-                        loader: ModLoader::Fabric,
+                        mc_version: "1.21.1".to_string(),
+                        loader: ModLoader::NeoForge,
+                        unsup_url: String::new(),
                         notes: String::new(),
                     };
                 }
@@ -1000,14 +1114,19 @@ impl GrassApp {
                             .size(12.5)
                             .color(loader_color(inst.loader)),
                     );
-                    if inst.is_managed_smp {
+                    if inst.unsup_url.is_some() || inst.is_managed_smp {
+                        let sync_lbl = if inst.unsup_url.is_some() {
+                            "unsup Auto-Synced"
+                        } else {
+                            "SMP Auto-Synced"
+                        };
                         Frame::new()
                             .fill(Color32::from_rgb(38, 72, 46))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(6, 2))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("Banker SMP Auto-Synced")
+                                    RichText::new(sync_lbl)
                                         .size(10.5)
                                         .color(Color32::from_rgb(155, 240, 165)),
                                 );
@@ -1121,7 +1240,7 @@ impl GrassApp {
                 }
                 if inst.is_managed_smp && !self.manifest.servers.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Banker SMP Address").strong().size(11.5));
+                    ui.label(RichText::new("Server Addresses").strong().size(11.5));
                     for srv in &self.manifest.servers {
                         ui.label(RichText::new(&srv.name).size(10.5).color(Color32::from_rgb(135, 210, 145)));
                         ui.horizontal(|ui| {
@@ -1173,6 +1292,352 @@ impl GrassApp {
                 });
             ui.add_space(6.0);
         }
+    }
+
+    fn render_home_workspace(&mut self, ui: &mut egui::Ui) {
+        let mut active_inst = self
+            .selected_instance()
+            .cloned()
+            .or_else(|| {
+                self.instances
+                    .iter()
+                    .find(|i| i.unsup_url.is_some())
+                    .cloned()
+            })
+            .or_else(|| self.instances.first().cloned());
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // 1. Featured Starting Menu Hero Card
+            Frame::new()
+                .fill(Color32::from_rgb(20, 32, 26))
+                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(56, 155, 88)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    let meta = active_inst
+                        .as_ref()
+                        .and_then(|i| self.unsup_meta_cache.get(&i.id))
+                        .cloned();
+
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                        paint_grass_block_icon(ui.painter(), icon_rect);
+                        ui.add_space(10.0);
+
+                        ui.vertical(|ui| {
+                            let title = active_inst
+                                .as_ref()
+                                .map(|i| i.name.as_str())
+                                .unwrap_or("Grass Aero SMP");
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(title)
+                                        .strong()
+                                        .size(21.0)
+                                        .color(Color32::from_rgb(236, 253, 245)),
+                                );
+                                ui.add_space(6.0);
+                                let ver_badge = meta
+                                    .as_ref()
+                                    .map(|m| format!("unsup v{} ({} mods)", m.version, m.mod_count))
+                                    .unwrap_or_else(|| "unsup auto-sync".to_string());
+                                Frame::new()
+                                    .fill(Color32::from_rgb(28, 72, 45))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(ver_badge)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(Color32::from_rgb(134, 239, 172)),
+                                        );
+                                    });
+                            });
+
+                            if let Some(ref inst) = active_inst {
+                                let loader_txt = format!(
+                                    "{} {} • {} • Creative Aero SMP",
+                                    inst.loader.display_name(),
+                                    inst.mc_version,
+                                    inst.loader_version.as_deref().unwrap_or("auto")
+                                );
+                                ui.label(
+                                    RichText::new(loader_txt)
+                                        .size(12.5)
+                                        .color(Color32::from_rgb(167, 243, 208)),
+                                );
+                            }
+                            ui.label(
+                                RichText::new("Server: cheerleader-griffin.tun.ply.gg  |  Create Aeronautics + Gyroscopes + Big Cannons + Radars + HBS Satellites")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(156, 175, 165)),
+                            );
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let is_running = self.running.is_some();
+                        let launch_lbl = if self.busy_pack_op {
+                            "Syncing..."
+                        } else if is_running {
+                            "Game Running..."
+                        } else {
+                            "Auto-Sync & Play"
+                        };
+                        let play_btn = egui::Button::new(
+                            RichText::new(launch_lbl)
+                                .strong()
+                                .size(14.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(if is_running || self.busy_pack_op {
+                            Color32::from_rgb(55, 65, 75)
+                        } else {
+                            Color32::from_rgb(34, 150, 74)
+                        })
+                        .min_size(Vec2::new(165.0, 34.0));
+
+                        if ui
+                            .add_enabled(!is_running && !self.busy_pack_op && active_inst.is_some(), play_btn)
+                            .clicked()
+                        {
+                            if let Some(ref inst) = active_inst {
+                                self.selected_instance_id = Some(inst.id.clone());
+                            }
+                            self.launch_selected();
+                        }
+
+                        if let Some(ref inst) = active_inst {
+                            if inst.unsup_url.is_some()
+                                && ui
+                                    .add_enabled(
+                                        !self.busy_pack_op && !is_running,
+                                        egui::Button::new("Sync Mods Now").min_size(Vec2::new(115.0, 34.0)),
+                                    )
+                                    .clicked()
+                            {
+                                self.trigger_unsup_sync(inst.clone());
+                            }
+                        }
+
+                        if ui
+                            .add(egui::Button::new("Copy Java IP").min_size(Vec2::new(100.0, 34.0)))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text("cheerleader-griffin.tun.ply.gg".to_string());
+                            self.banner_info = Some("Copied server IP: cheerleader-griffin.tun.ply.gg".to_string());
+                        }
+
+                        if let Some(ref inst) = active_inst {
+                            if ui
+                                .add(egui::Button::new("Open Instance").min_size(Vec2::new(108.0, 34.0)))
+                                .clicked()
+                            {
+                                self.selected_instance_id = Some(inst.id.clone());
+                                self.refresh_selected_instance_details();
+                                self.view = WorkspaceView::EditInstance;
+                            }
+                        }
+                    });
+                });
+
+            ui.add_space(12.0);
+
+            // 2. Two-column panel: Left = Client-Side Customization (unsup flavors), Right = Addons & Quick Actions
+            ui.columns(2, |cols| {
+                // LEFT: Client-side unsup flavor customizer
+                Frame::new()
+                    .fill(Color32::from_rgb(26, 30, 38))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 70)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14))
+                    .show(&mut cols[0], |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Client-Side Mods (unsup Flavors)")
+                                    .strong()
+                                    .size(14.5)
+                                    .color(Color32::from_rgb(225, 240, 230)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Refresh").clicked() {
+                                    self.refresh_selected_unsup_meta();
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new("Toggle optional client-only mods — automatically installed or removed before launch:")
+                                .size(11.5)
+                                .color(Color32::from_rgb(148, 160, 175)),
+                        );
+                        ui.add_space(8.0);
+
+                        if let Some(ref mut inst) = active_inst {
+                            let meta_opt = self.unsup_meta_cache.get(&inst.id).cloned();
+                            let err_opt = self.unsup_meta_errors.get(&inst.id).cloned();
+                            let is_loading = self.unsup_meta_loading.contains(&inst.id);
+
+                            if inst.unsup_url.is_none() {
+                                ui.label(
+                                    RichText::new("Select Grass Aero SMP or link an unsup.ini / pack.toml URL in Instance Settings.")
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(160, 170, 180)),
+                                );
+                            } else if let Some(meta) = meta_opt {
+                                if meta.flavor_groups.is_empty() {
+                                    ui.label("This pack has no optional flavor toggles.");
+                                } else {
+                                    let mut changed = false;
+                                    for fg in &meta.flavor_groups {
+                                        let cur = inst
+                                            .unsup_flavors
+                                            .get(&fg.id)
+                                            .cloned()
+                                            .or_else(|| fg.default_choice.clone())
+                                            .unwrap_or_default();
+
+                                        Frame::new()
+                                            .fill(Color32::from_rgb(32, 37, 47))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::same(9))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(&fg.name).strong().size(12.5).color(Color32::WHITE));
+                                                    if fg.choices.len() == 2 {
+                                                        let on_choice = fg.choices.iter().find(|c| c.id.ends_with("_on") || c.name.eq_ignore_ascii_case("Enabled"));
+                                                        let off_choice = fg.choices.iter().find(|c| c.id.ends_with("_off") || c.name.to_lowercase().starts_with("disabled"));
+                                                        if let (Some(on_c), Some(off_c)) = (on_choice, off_choice) {
+                                                            let enabled = cur == on_c.id;
+                                                            let (pill_txt, pill_bg, pill_fg) = if enabled {
+                                                                ("ON", Color32::from_rgb(34, 145, 72), Color32::WHITE)
+                                                            } else {
+                                                                ("OFF", Color32::from_rgb(55, 62, 74), Color32::from_rgb(195, 205, 218))
+                                                            };
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                let toggle = egui::Button::new(RichText::new(pill_txt).strong().size(11.0).color(pill_fg))
+                                                                    .fill(pill_bg)
+                                                                    .min_size(Vec2::new(42.0, 22.0));
+                                                                if ui.add(toggle).clicked() {
+                                                                    let next = if !enabled { on_c.id.clone() } else { off_c.id.clone() };
+                                                                    inst.unsup_flavors.insert(fg.id.clone(), next);
+                                                                    changed = true;
+                                                                }
+                                                            });
+                                                        }
+                                                    }
+                                                });
+                                                if !fg.description.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(&fg.description)
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(155, 168, 182)),
+                                                    );
+                                                }
+                                                if fg.choices.len() > 2 {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for ch in &fg.choices {
+                                                            if ui.selectable_label(cur == ch.id, &ch.name).clicked() {
+                                                                inst.unsup_flavors.insert(fg.id.clone(), ch.id.clone());
+                                                                changed = true;
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        ui.add_space(5.0);
+                                    }
+                                    if changed {
+                                        let _ = importers::save_instance_config(&self.instances_root(), inst);
+                                        let mc_dir = inst.minecraft_dir(&self.instances_root());
+                                        if let Some(ref u) = inst.unsup_url {
+                                            let _ = unsup::write_unsup_ini_flavors(&mc_dir, u, &inst.unsup_flavors);
+                                        }
+                                        if let Some(slot) = self.instances.iter_mut().find(|x| x.id == inst.id) {
+                                            *slot = inst.clone();
+                                        }
+                                        self.banner_info = Some("Saved flavor preferences! Click 'Apply & Sync' or 'Auto-Sync & Play'.".to_string());
+                                    }
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy_pack_op && self.running.is_none(),
+                                            egui::Button::new("Apply & Sync Selection").min_size(Vec2::new(165.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_unsup_sync(inst.clone());
+                                    }
+                                }
+                            } else if is_loading {
+                                ui.label(RichText::new("Fetching unsup.toml flavors from cloud1...").color(Color32::from_rgb(120, 200, 150)));
+                            } else if let Some(err) = err_opt {
+                                ui.label(RichText::new(format!("Could not reach unsup host: {}", err)).size(11.5).color(Color32::from_rgb(235, 145, 120)));
+                            }
+                        }
+                    });
+
+                // RIGHT: Pack highlights + Quick launcher actions
+                Frame::new()
+                    .fill(Color32::from_rgb(26, 30, 38))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 70)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14))
+                    .show(&mut cols[1], |ui| {
+                        ui.label(
+                            RichText::new("What's Inside Grass Aero SMP")
+                                .strong()
+                                .size(14.5)
+                                .color(Color32::from_rgb(225, 240, 230)),
+                        );
+                        ui.add_space(6.0);
+                        let highlights = [
+                            ("Physics & Flight", "Create Aeronautics 1.3.3, Sable 2.0.6, SableBeyond, Encased Fluid Pipes, Toolgun, Transmission & Linkage"),
+                            ("Gyroscopes & Controls", "Create Aeronautics: Gyroscope Stabilizers 1.2.2 + Create: Aeroworks 1.5.0 (gyroscopes & flight blocks)"),
+                            ("Combat & Space", "Create Big Cannons, CBC Going Ballistic, Create Radars, Aero Radar, HBS Satellites"),
+                            ("Performance & Building", "Sodium 0.8.13 (Veil 4.3.2 compatible), Lithium, FerriteCore, ModernFix, Create Deco, Copycats+, Chisels & Bits"),
+                        ];
+                        for (head, desc) in highlights {
+                            Frame::new()
+                                .fill(Color32::from_rgb(32, 37, 47))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(9))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(head).strong().size(12.0).color(Color32::from_rgb(134, 239, 172)));
+                                    ui.label(RichText::new(desc).size(11.0).color(Color32::from_rgb(175, 186, 198)));
+                                });
+                            ui.add_space(5.0);
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Quick Actions").strong().size(13.0));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("All Instances").clicked() {
+                                self.view = WorkspaceView::Instances;
+                            }
+                            if ui.button("+ Import Zip / .mrpack").clicked() {
+                                self.pick_and_import_pack();
+                            }
+                            if ui.button("+ New / Link unsup").clicked() {
+                                self.new_draft = NewInstanceDraft {
+                                    open: true,
+                                    name: String::new(),
+                                    group: "Auto-Updating (unsup)".to_string(),
+                                    mc_version: "1.21.1".to_string(),
+                                    loader: ModLoader::NeoForge,
+                                    unsup_url: String::new(),
+                                    notes: String::new(),
+                                };
+                            }
+                            if ui.button("Switch Account").clicked() {
+                                self.show_accounts_modal = true;
+                            }
+                        });
+                    });
+            });
+        });
     }
 
     fn render_instances_workspace(&mut self, ui: &mut egui::Ui) {
@@ -1285,6 +1750,7 @@ impl GrassApp {
                             self.config.selected_instance_id = Some(inst.id.clone());
                             self.save_cfg();
                             self.refresh_selected_instance_details();
+                            self.refresh_selected_unsup_meta();
                         }
                         if resp.double_clicked() {
                             self.selected_instance_id = Some(inst.id.clone());
@@ -1817,6 +2283,25 @@ impl GrassApp {
                     inst.jvm_args_override = if jvm_str.trim().is_empty() { None } else { Some(jvm_str) };
                     save_needed = true;
                 }
+                ui.label("unsup URL (unsup.ini or pack.toml for auto-sync):");
+                let mut u_str = inst.unsup_url.clone().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    if ui.add(egui::TextEdit::singleline(&mut u_str).desired_width(360.0)).changed() {
+                        inst.unsup_url = if u_str.trim().is_empty() {
+                            None
+                        } else {
+                            Some(u_str.trim().to_string())
+                        };
+                        save_needed = true;
+                    }
+                    if inst.unsup_url.is_some()
+                        && ui
+                            .add_enabled(!self.busy_pack_op && self.running.is_none(), egui::Button::new("Sync Now"))
+                            .clicked()
+                    {
+                        self.trigger_unsup_sync(inst.clone());
+                    }
+                });
                 ui.label("Notes:");
                 if ui.text_edit_multiline(&mut inst.notes).changed() {
                     save_needed = true;
@@ -1872,6 +2357,9 @@ impl GrassApp {
                             }
                         }
                     });
+                    ui.add_space(6.0);
+                    ui.label("Optional unsup URL (unsup.ini or pack.toml):");
+                    ui.text_edit_singleline(&mut self.new_draft.unsup_url);
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui.button("Create Instance").clicked() {
@@ -1883,7 +2371,12 @@ impl GrassApp {
                                 &self.new_draft.group,
                                 &self.new_draft.notes,
                             ) {
-                                Ok(inst) => {
+                                Ok(mut inst) => {
+                                    let u = self.new_draft.unsup_url.trim().to_string();
+                                    if !u.is_empty() {
+                                        inst.unsup_url = Some(u);
+                                        let _ = importers::save_instance_config(&self.instances_root(), &inst);
+                                    }
                                     self.selected_instance_id = Some(inst.id);
                                     self.reload_instances();
                                     self.new_draft.open = false;

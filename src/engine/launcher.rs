@@ -1,11 +1,12 @@
-use crate::engine::{accounts, importers, java, loaders, modrinth, mojang, servers_dat};
+use crate::engine::{accounts, importers, java, loaders, modrinth, mojang, servers_dat, unsup};
 use crate::models::{
     base_data_dir, AccountKind, InstanceConfig, InstalledAsset, InstalledMod, LauncherConfig,
     MinecraftAccount, ModLoader, NodeManifest, ScreenshotEntry, UiEvent, WorldEntry,
+    DEFAULT_AERO_UNSUP_URL,
 };
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -28,16 +29,59 @@ struct FabricModJson {
     icon: Option<serde_json::Value>,
 }
 
+fn default_aero_flavors() -> HashMap<String, String> {
+    HashMap::from([
+        ("fancymenu".to_string(), "fancymenu_on".to_string()),
+        ("figura".to_string(), "figura_on".to_string()),
+        ("skinlayers3d".to_string(), "skinlayers3d_on".to_string()),
+        ("not_enough_animations".to_string(), "nea_on".to_string()),
+        ("essential".to_string(), "essential_off".to_string()),
+    ])
+}
+
 pub fn ensure_default_smp_instance(instances_root: &Path, manifest: &NodeManifest) -> Vec<InstanceConfig> {
     let existing = importers::load_all_instances(instances_root);
+    let seed_marker = instances_root
+        .parent()
+        .unwrap_or(instances_root)
+        .join(".seeded_aero_unsup_v21");
+
+    if !seed_marker.is_file() && !existing.iter().any(|i| i.id == "grass-aero-unsup") {
+        let aero = InstanceConfig {
+            id: "grass-aero-unsup".to_string(),
+            name: "Grass Aero SMP".to_string(),
+            group: "Featured SMP".to_string(),
+            mc_version: "1.21.1".to_string(),
+            loader: ModLoader::NeoForge,
+            loader_version: Some("21.1.268".to_string()),
+            icon_key: "neoforge".to_string(),
+            icon_url: None,
+            java_override: None,
+            ram_mb_override: Some(4096),
+            jvm_args_override: None,
+            play_time_secs: 0,
+            last_played_at: None,
+            modrinth_project_id: None,
+            notes: "Creative NeoForge 1.21.1 • Create Aeronautics + Gyroscopes + Big Cannons + Radars + Satellites (unsup auto-sync)".to_string(),
+            is_managed_smp: true,
+            unsup_url: Some(DEFAULT_AERO_UNSUP_URL.to_string()),
+            unsup_flavors: default_aero_flavors(),
+        };
+        if importers::save_instance_config(instances_root, &aero).is_ok() {
+            let mc_dir = aero.minecraft_dir(instances_root);
+            let _ = servers_dat::ensure_servers_dat(&mc_dir, &manifest.servers);
+            let _ = std::fs::write(&seed_marker, "seeded");
+        }
+    }
+
     if !existing.is_empty() {
-        return existing;
+        return importers::load_all_instances(instances_root);
     }
 
     let inst = InstanceConfig {
         id: "banker-smp".to_string(),
         name: "Banker SMP".to_string(),
-        group: "Featured Server".to_string(),
+        group: "Featured SMP".to_string(),
         mc_version: manifest.recommended_version.clone(),
         loader: ModLoader::Fabric,
         loader_version: None,
@@ -51,6 +95,8 @@ pub fn ensure_default_smp_instance(instances_root: &Path, manifest: &NodeManifes
         modrinth_project_id: None,
         notes: manifest.motd.clone(),
         is_managed_smp: true,
+        unsup_url: None,
+        unsup_flavors: HashMap::new(),
     };
 
     if importers::save_instance_config(instances_root, &inst).is_ok() {
@@ -94,6 +140,8 @@ pub fn create_new_instance(
         modrinth_project_id: None,
         notes: notes.to_string(),
         is_managed_smp: false,
+        unsup_url: None,
+        unsup_flavors: HashMap::new(),
     };
     importers::save_instance_config(instances_root, &inst)?;
     Ok(inst)
@@ -472,8 +520,15 @@ pub async fn launch_instance(
     }
     classpath_jars.push(mc_install.client_jar.clone());
 
-    // 4. Managed Banker SMP server sync + first-time optimization mods
-    if instance.is_managed_smp {
+    // 4. unsup auto-sync OR managed vanilla optimization mods
+    if let Some(unsup_url) = instance
+        .unsup_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        unsup::sync_instance(&client, &inst_mc_dir, unsup_url, &instance.unsup_flavors, &tx).await?;
+        let _ = servers_dat::ensure_servers_dat(&inst_mc_dir, &manifest.servers);
+    } else if instance.is_managed_smp {
         let _ = servers_dat::ensure_servers_dat(&inst_mc_dir, &manifest.servers);
         let mods_dir = inst_mc_dir.join("mods");
         let has_any_mod = std::fs::read_dir(&mods_dir)
@@ -536,7 +591,7 @@ pub async fn launch_instance(
     }
     cmd.arg(format!("-Djava.library.path={}", mc_install.natives_dir.display()));
     cmd.arg("-Dminecraft.launcher.brand=GrassLauncher");
-    cmd.arg("-Dminecraft.launcher.version=2.0.0");
+    cmd.arg("-Dminecraft.launcher.version=2.1.0");
     cmd.arg("-cp").arg(cp);
     cmd.arg(&main_class);
     cmd.arg("--username").arg(&active_account.username);
@@ -551,7 +606,7 @@ pub async fn launch_instance(
         AccountKind::Microsoft => "msa",
         AccountKind::Offline => "legacy",
     });
-    cmd.arg("--versionType").arg("Grass Launcher 2.0");
+    cmd.arg("--versionType").arg("Grass Launcher 2.1");
     for arg in &loader_res.extra_game_args {
         cmd.arg(arg);
     }

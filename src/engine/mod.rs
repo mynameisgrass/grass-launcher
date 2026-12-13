@@ -7,3 +7,4 @@ pub mod modrinth;
 pub mod mojang;
 pub mod node;
 pub mod servers_dat;
+pub mod unsup;
