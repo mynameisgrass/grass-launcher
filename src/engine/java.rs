@@ -50,6 +50,15 @@ pub async fn ensure_java(
         let _ = tx.send(UiEvent::Log(format!("Using cached Java {} at {}", major, existing.display())));
         return Ok(existing);
     }
+    if let Some((src_launcher, shared_java)) = crate::engine::shared_cache::find_reusable_java(major) {
+        let _ = tx.send(UiEvent::Log(format!(
+            "[Shared Cache] Reusing Java {} from {}: {}",
+            major,
+            src_launcher,
+            shared_java.display()
+        )));
+        return Ok(shared_java);
+    }
 
     tokio::fs::create_dir_all(&target_dir)
         .await

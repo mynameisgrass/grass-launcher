@@ -286,18 +286,25 @@ async fn install_neoforge(
         .join(format!("{}.json", version_id));
 
     if !profile_path.exists() {
-        let installer_url = format!(
-            "https://maven.neoforged.net/releases/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
-            nf_ver, nf_ver
-        );
-        let installer_jar = mc_dir.join("cache").join(format!("neoforge-{}-installer.jar", nf_ver));
-        let _ = tx.send(UiEvent::Progress {
-            stage: format!("Downloading NeoForge {} installer...", nf_ver),
-            fraction: 0.74,
-            detail: "maven.neoforged.net".into(),
-        });
-        download_verified(client, &installer_url, &installer_jar, None).await?;
-        run_installer_cli(mc_dir, java_bin, &installer_jar, "NeoForge", tx).await?;
+        if let Some(src_name) = crate::engine::shared_cache::try_reuse_version_profile(mc_dir, &version_id) {
+            let _ = tx.send(UiEvent::Log(format!(
+                "[Shared Cache] Reused pre-installed NeoForge {} from {}.",
+                nf_ver, src_name
+            )));
+        } else {
+            let installer_url = format!(
+                "https://maven.neoforged.net/releases/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
+                nf_ver, nf_ver
+            );
+            let installer_jar = mc_dir.join("cache").join(format!("neoforge-{}-installer.jar", nf_ver));
+            let _ = tx.send(UiEvent::Progress {
+                stage: format!("Downloading NeoForge {} installer...", nf_ver),
+                fraction: 0.74,
+                detail: "maven.neoforged.net".into(),
+            });
+            download_verified(client, &installer_url, &installer_jar, None).await?;
+            run_installer_cli(mc_dir, java_bin, &installer_jar, "NeoForge", tx).await?;
+        }
     }
 
     load_child_version_profile(mc_dir, &profile_path, &version_id, Some(nf_ver))
@@ -338,19 +345,26 @@ async fn install_forge(
         .join(format!("{}.json", version_id));
 
     if !profile_path.exists() {
-        let full = format!("{}-{}", mc_version, forge_ver);
-        let installer_url = format!(
-            "https://maven.minecraftforge.net/net/minecraftforge/forge/{}/forge-{}-installer.jar",
-            full, full
-        );
-        let installer_jar = mc_dir.join("cache").join(format!("forge-{}-installer.jar", full));
-        let _ = tx.send(UiEvent::Progress {
-            stage: format!("Downloading Forge {} installer...", full),
-            fraction: 0.74,
-            detail: "maven.minecraftforge.net".into(),
-        });
-        download_verified(client, &installer_url, &installer_jar, None).await?;
-        run_installer_cli(mc_dir, java_bin, &installer_jar, "Forge", tx).await?;
+        if let Some(src_name) = crate::engine::shared_cache::try_reuse_version_profile(mc_dir, &version_id) {
+            let _ = tx.send(UiEvent::Log(format!(
+                "[Shared Cache] Reused pre-installed Forge {} from {}.",
+                forge_ver, src_name
+            )));
+        } else {
+            let full = format!("{}-{}", mc_version, forge_ver);
+            let installer_url = format!(
+                "https://maven.minecraftforge.net/net/minecraftforge/forge/{}/forge-{}-installer.jar",
+                full, full
+            );
+            let installer_jar = mc_dir.join("cache").join(format!("forge-{}-installer.jar", full));
+            let _ = tx.send(UiEvent::Progress {
+                stage: format!("Downloading Forge {} installer...", full),
+                fraction: 0.74,
+                detail: "maven.minecraftforge.net".into(),
+            });
+            download_verified(client, &installer_url, &installer_jar, None).await?;
+            run_installer_cli(mc_dir, java_bin, &installer_jar, "Forge", tx).await?;
+        }
     }
 
     load_child_version_profile(mc_dir, &profile_path, &version_id, Some(forge_ver))

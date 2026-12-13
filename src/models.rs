@@ -296,6 +296,12 @@ pub struct LauncherConfig {
     pub java_path_override: String,
     #[serde(default)]
     pub close_on_launch: bool,
+    #[serde(default = "default_true")]
+    pub reuse_other_launchers: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_username() -> String {
@@ -344,6 +350,7 @@ impl Default for LauncherConfig {
             curseforge_api_key: String::new(),
             java_path_override: String::new(),
             close_on_launch: false,
+            reuse_other_launchers: true,
         }
     }
 }

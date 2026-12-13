@@ -1,6 +1,6 @@
 [package]
 name = "grass-launcher"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 description = "Prism-inspired multi-instance Minecraft launcher with full unsup auto-sync, Starting Menu customizer, MS & Offline auth, and .mrpack/Prism/CurseForge support"
 

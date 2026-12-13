@@ -153,6 +153,9 @@ pub async fn download_verified(
     if sha1_matches(dest, expected_sha1) {
         return Ok(());
     }
+    if crate::engine::shared_cache::try_reuse_shared_file(dest, expected_sha1).is_some() {
+        return Ok(());
+    }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -415,6 +418,15 @@ pub async fn install_minecraft(
 
     for r in asset_results {
         r?;
+    }
+
+    let (reused_count, saved_bytes) = crate::engine::shared_cache::session_stats();
+    if reused_count > 0 {
+        let mb = saved_bytes as f64 / (1024.0 * 1024.0);
+        let _ = tx.send(UiEvent::Log(format!(
+            "[Shared Cache] Reused {} local files ({:.1} MB saved via zero-space hardlinks).",
+            reused_count, mb
+        )));
     }
 
     Ok(MojangInstallResult {

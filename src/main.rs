@@ -4,7 +4,7 @@ mod engine;
 mod models;
 mod textures;
 
-use crate::engine::{accounts, importers, launcher, modrinth, node, unsup};
+use crate::engine::{accounts, importers, launcher, modrinth, node, shared_cache, unsup};
 use crate::models::{
     base_data_dir, AccountKind, AccountsStore, InstanceConfig, InstalledAsset, InstalledMod,
     LauncherConfig, MinecraftAccount, ModLoader, ModSearchResult, ModrinthProjectType,
@@ -26,7 +26,7 @@ fn main() -> eframe::Result<()> {
     let icon = build_app_icon();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Grass Launcher 2.1")
+            .with_title("Grass Launcher 2.2")
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([900.0, 580.0])
             .with_icon(Arc::new(icon)),
@@ -194,6 +194,7 @@ impl GrassApp {
         let _ = std::fs::create_dir_all(&instances_root);
 
         let config = load_config(&data_dir);
+        shared_cache::set_enabled(config.reuse_other_launchers);
         let accounts = accounts::load_accounts(&data_dir, &config.username);
         let fallback = node::fallback_manifest();
         let instances = launcher::ensure_default_smp_instance(&instances_root, &fallback);
@@ -269,7 +270,21 @@ impl GrassApp {
             progress_stage: "Ready".to_string(),
             progress_fraction: 0.0,
             progress_detail: "Select an instance, customize unsup flavors, or browse Modrinth".to_string(),
-            logs: vec!["[Grass Launcher 2.1] Initialized Prism + unsup Packwiz instance engine.".to_string()],
+            logs: {
+                let detected = shared_cache::detected_launchers();
+                let mut l = vec!["[Grass Launcher 2.2] Initialized Prism + unsup + Shared Cache engine.".to_string()];
+                if detected.is_empty() {
+                    l.push("[Shared Cache] No external launcher caches detected.".to_string());
+                } else {
+                    let names: Vec<&str> = detected.iter().map(|d| d.name).collect();
+                    l.push(format!(
+                        "[Shared Cache] Detected {} launcher(s): {} (hardlinking assets, libraries & Java).",
+                        detected.len(),
+                        names.join(", ")
+                    ));
+                }
+                l
+            },
             banner_error: None,
             banner_info: None,
         };
@@ -903,7 +918,7 @@ impl GrassApp {
                                 .size(15.0)
                                 .color(Color32::from_rgb(225, 240, 225)),
                         );
-                        ui.label(RichText::new("v2.1").size(11.0).color(Color32::from_rgb(120, 175, 125)));
+                        ui.label(RichText::new("v2.2").size(11.0).color(Color32::from_rgb(120, 175, 125)));
 
                         ui.separator();
 
@@ -2510,7 +2525,7 @@ impl GrassApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size([500.0, 390.0])
+                .fixed_size([520.0, 475.0])
                 .show(ctx, |ui| {
                     let mut changed = false;
                     ui.label(format!("Default Memory Allocation: {} MB", self.config.ram_mb));
@@ -2521,10 +2536,38 @@ impl GrassApp {
                     if ui.text_edit_singleline(&mut self.config.jvm_args).changed() {
                         changed = true;
                     }
-                    ui.label("Java Binary Override (optional, blank = auto Adoptium JRE):");
+                    ui.label("Java Binary Override (optional, blank = auto Adoptium / Shared JRE):");
                     if ui.text_edit_singleline(&mut self.config.java_path_override).changed() {
                         changed = true;
                     }
+                    ui.add_space(6.0);
+                    if ui.checkbox(
+                        &mut self.config.reuse_other_launchers,
+                        "Share assets, libraries & Java with other launchers (zero-space hardlinks)",
+                    ).changed() {
+                        shared_cache::set_enabled(self.config.reuse_other_launchers);
+                        changed = true;
+                    }
+                    let detected = shared_cache::detected_launchers();
+                    let (reused_cnt, saved_bytes) = shared_cache::session_stats();
+                    let cache_txt = if detected.is_empty() {
+                        "Detected launchers: none found on this PC yet".to_string()
+                    } else {
+                        let names: Vec<&str> = detected.iter().map(|d| d.name).collect();
+                        format!(
+                            "Detected ({}): {} | Saved this session: {} files ({:.1} MB)",
+                            detected.len(),
+                            names.join(", "),
+                            reused_cnt,
+                            saved_bytes as f64 / (1024.0 * 1024.0)
+                        )
+                    };
+                    ui.label(
+                        RichText::new(cache_txt)
+                            .size(11.0)
+                            .color(Color32::from_rgb(134, 239, 172)),
+                    );
+                    ui.add_space(4.0);
                     ui.label("Microsoft Azure Client ID (for MSA Login):");
                     if ui.text_edit_singleline(&mut self.config.msa_client_id).changed() {
                         changed = true;

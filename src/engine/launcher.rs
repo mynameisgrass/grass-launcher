@@ -581,7 +581,7 @@ pub async fn launch_instance(
     }
     cmd.arg(format!("-Djava.library.path={}", mc_install.natives_dir.display()));
     cmd.arg("-Dminecraft.launcher.brand=GrassLauncher");
-    cmd.arg("-Dminecraft.launcher.version=2.1.1");
+    cmd.arg("-Dminecraft.launcher.version=2.2.0");
     cmd.arg("-cp").arg(cp);
     cmd.arg(&main_class);
     cmd.arg("--username").arg(&active_account.username);
@@ -596,7 +596,7 @@ pub async fn launch_instance(
         AccountKind::Microsoft => "msa",
         AccountKind::Offline => "legacy",
     });
-    cmd.arg("--versionType").arg("Grass Launcher 2.1.1");
+    cmd.arg("--versionType").arg("Grass Launcher 2.2.0");
     for arg in &loader_res.extra_game_args {
         cmd.arg(arg);
     }

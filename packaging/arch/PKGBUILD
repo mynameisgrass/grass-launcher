@@ -1,5 +1,5 @@
 pkgname=grass-launcher
-pkgver=2.1.1
+pkgver=2.2.0
 pkgrel=1
 pkgdesc="Prism-inspired multi-instance Minecraft launcher with MS/Offline auth, pack import, Modrinth browser, and Banker SMP sync"
 arch=('x86_64')
