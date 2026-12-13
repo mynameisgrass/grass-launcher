@@ -1,0 +1,81 @@
+name: Build & Release Grass Launcher
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI deps
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev
+      - name: Build Linux release
+        run: cargo build --release
+      - name: Package .deb
+        run: |
+          mkdir -p deb/DEBIAN deb/usr/bin deb/usr/share/applications
+          cp target/release/grass-launcher deb/usr/bin/grass-launcher
+          chmod 755 deb/usr/bin/grass-launcher
+          cat <<'EOF' > deb/DEBIAN/control
+          Package: grass-launcher
+          Version: 1.0.0
+          Section: games
+          Priority: optional
+          Architecture: amd64
+          Maintainer: grassthedev
+          Description: Prism-inspired offline Minecraft launcher for Banker SMP
+          EOF
+          cat <<'EOF' > deb/usr/share/applications/grass-launcher.desktop
+          [Desktop Entry]
+          Type=Application
+          Name=Grass Launcher
+          Exec=/usr/bin/grass-launcher
+          Terminal=false
+          Categories=Game;
+          EOF
+          dpkg-deb --build deb grass-launcher-amd64.deb
+      - name: Rename binary
+        run: cp target/release/grass-launcher grass-launcher-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            grass-launcher-linux
+            grass-launcher-amd64.deb
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows release
+        run: cargo build --release
+      - name: Rename binary
+        run: Copy-Item target\release\grass-launcher.exe grass-launcher-windows.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: grass-launcher-windows.exe
+
+  release:
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            grass-launcher-linux
+            grass-launcher-amd64.deb
+            grass-launcher-windows.exe

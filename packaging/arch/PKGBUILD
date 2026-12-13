@@ -1,0 +1,31 @@
+pkgname=grass-launcher
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Prism-inspired offline Minecraft launcher for Banker SMP"
+arch=('x86_64')
+url="https://github.com/grassthedev/grass-launcher"
+license=('MIT')
+depends=('gcc-libs' 'libxkbcommon' 'wayland' 'libglvnd')
+makedepends=('cargo')
+source=("git+https://github.com/grassthedev/grass-launcher.git#tag=v${pkgver}")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$srcdir/$pkgname"
+  install -Dm755 "target/release/grass-launcher" "$pkgdir/usr/bin/grass-launcher"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/grass-launcher.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Grass Launcher
+Comment=Offline Minecraft launcher for Banker SMP
+Exec=/usr/bin/grass-launcher
+Icon=grass-launcher
+Terminal=false
+Categories=Game;
+EOF
+}
