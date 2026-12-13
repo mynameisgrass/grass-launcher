@@ -3,11 +3,11 @@ pkgver=1.0.0
 pkgrel=1
 pkgdesc="Prism-inspired offline Minecraft launcher for Banker SMP"
 arch=('x86_64')
-url="https://github.com/grassthedev/grass-launcher"
+url="https://github.com/mynameisgrass/grass-launcher"
 license=('MIT')
 depends=('gcc-libs' 'libxkbcommon' 'wayland' 'libglvnd')
 makedepends=('cargo')
-source=("git+https://github.com/grassthedev/grass-launcher.git#tag=v${pkgver}")
+source=("git+https://github.com/mynameisgrass/grass-launcher.git#tag=v${pkgver}")
 sha256sums=('SKIP')
 
 build() {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${GRASS_REPO:-grassthedev/grass-launcher}"
+REPO="${GRASS_REPO:-mynameisgrass/grass-launcher}"
 INSTALL_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"

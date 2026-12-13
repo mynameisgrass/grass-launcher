@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:GRASS_REPO) { $env:GRASS_REPO } else { "grassthedev/grass-launcher" }
+$Repo = if ($env:GRASS_REPO) { $env:GRASS_REPO } else { "mynameisgrass/grass-launcher" }
 $InstallDir = Join-Path $env:LOCALAPPDATA "GrassLauncher"
 $ExePath = Join-Path $InstallDir "grass-launcher.exe"
 
