@@ -503,22 +503,12 @@ pub async fn launch_instance(
     let main_class = loader_res
         .main_class
         .unwrap_or_else(|| mc_install.version_detail.main_class.clone());
-    let mut classpath_jars: Vec<PathBuf> = Vec::new();
-    let mut seen_jars: HashSet<String> = HashSet::new();
-
-    for j in loader_res.extra_jars {
-        if let Some(name) = j.file_name().map(|s| s.to_string_lossy().to_string()) {
-            seen_jars.insert(name);
-        }
-        classpath_jars.push(j);
-    }
-    for j in mc_install.library_jars {
-        let name = j.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        if !seen_jars.contains(&name) {
-            classpath_jars.push(j);
-        }
-    }
-    classpath_jars.push(mc_install.client_jar.clone());
+    let classpath_jars = build_classpath(
+        &main_class,
+        loader_res.extra_jars,
+        mc_install.library_jars,
+        &mc_install.client_jar,
+    );
 
     // 4. unsup auto-sync OR managed vanilla optimization mods
     if let Some(unsup_url) = instance
@@ -591,7 +581,7 @@ pub async fn launch_instance(
     }
     cmd.arg(format!("-Djava.library.path={}", mc_install.natives_dir.display()));
     cmd.arg("-Dminecraft.launcher.brand=GrassLauncher");
-    cmd.arg("-Dminecraft.launcher.version=2.1.0");
+    cmd.arg("-Dminecraft.launcher.version=2.1.1");
     cmd.arg("-cp").arg(cp);
     cmd.arg(&main_class);
     cmd.arg("--username").arg(&active_account.username);
@@ -606,7 +596,7 @@ pub async fn launch_instance(
         AccountKind::Microsoft => "msa",
         AccountKind::Offline => "legacy",
     });
-    cmd.arg("--versionType").arg("Grass Launcher 2.1");
+    cmd.arg("--versionType").arg("Grass Launcher 2.1.1");
     for arg in &loader_res.extra_game_args {
         cmd.arg(arg);
     }
@@ -675,6 +665,63 @@ pub async fn launch_instance(
     let _ = importers::save_instance_config(&instances_root, &updated);
 
     Ok(elapsed)
+}
+
+/// Builds the JVM classpath while preventing raw Mojang `client_jar` (`_1._21._1`)
+/// from colliding with BootstrapLauncher/NeoForge/Forge JPMS patched modules.
+pub fn build_classpath(
+    main_class: &str,
+    extra_jars: Vec<PathBuf>,
+    library_jars: Vec<PathBuf>,
+    client_jar: &Path,
+) -> Vec<PathBuf> {
+    let mut classpath_jars: Vec<PathBuf> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut seen_artifacts: HashSet<String> = HashSet::new();
+
+    let artifact_key = |p: &Path| -> Option<String> {
+        let components: Vec<String> = p
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        let libs_pos = components.iter().position(|c| c == "libraries")?;
+        if components.len() >= libs_pos + 4 {
+            let group_and_artifact = components[libs_pos + 1..components.len() - 2].join("/");
+            return Some(group_and_artifact);
+        }
+        None
+    };
+
+    for j in extra_jars {
+        if let Some(name) = j.file_name().map(|s| s.to_string_lossy().to_string()) {
+            seen_names.insert(name);
+        }
+        if let Some(ak) = artifact_key(&j) {
+            seen_artifacts.insert(ak);
+        }
+        classpath_jars.push(j);
+    }
+
+    for j in library_jars {
+        let name = j
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let dup_artifact = artifact_key(&j)
+            .map(|ak| seen_artifacts.contains(&ak))
+            .unwrap_or(false);
+        if !seen_names.contains(&name) && !dup_artifact {
+            seen_names.insert(name);
+            classpath_jars.push(j);
+        }
+    }
+
+    let uses_bootstraplauncher = main_class.contains("bootstraplauncher");
+    if !uses_bootstraplauncher {
+        classpath_jars.push(client_jar.to_path_buf());
+    }
+
+    classpath_jars
 }
 
 #[cfg(test)]
@@ -749,5 +796,36 @@ mod tests {
         let all = importers::load_all_instances(&tmp);
         assert_eq!(all.len(), 2);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bootstraplauncher_classpath_excludes_raw_client_jar() {
+        let client_jar = PathBuf::from("/mc/versions/1.21.1/1.21.1.jar");
+        let extra = vec![PathBuf::from(
+            "/mc/libraries/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar",
+        )];
+        let vanilla_libs = vec![
+            PathBuf::from("/mc/libraries/org/ow2/asm/asm/9.6/asm-9.6.jar"),
+            PathBuf::from("/mc/libraries/com/google/guava/guava/32.1.2-jre/guava-32.1.2-jre.jar"),
+        ];
+
+        let nf_cp = build_classpath(
+            "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            extra.clone(),
+            vanilla_libs.clone(),
+            &client_jar,
+        );
+        assert!(!nf_cp.contains(&client_jar));
+        assert!(!nf_cp.iter().any(|p| p.ends_with("asm-9.6.jar")));
+        assert!(nf_cp.iter().any(|p| p.ends_with("asm-9.10.1.jar")));
+        assert!(nf_cp.iter().any(|p| p.ends_with("guava-32.1.2-jre.jar")));
+
+        let fabric_cp = build_classpath(
+            "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            extra,
+            vanilla_libs,
+            &client_jar,
+        );
+        assert!(fabric_cp.contains(&client_jar));
     }
 }

@@ -26,7 +26,7 @@ jobs:
           chmod 755 deb/usr/bin/grass-launcher
           cat <<'EOF' > deb/DEBIAN/control
           Package: grass-launcher
-          Version: 2.1.0
+          Version: 2.1.1
           Section: games
           Priority: optional
           Architecture: amd64
